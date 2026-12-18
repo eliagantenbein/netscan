@@ -12,6 +12,10 @@ use crate::scan::{par_map, Kind, Progress};
 
 const TIMEOUT: Duration = Duration::from_millis(1200);
 const SNMP_TIMEOUT: Duration = Duration::from_millis(900);
+/// For one whole conversation: a host that trickles byte by byte must not hold up the scan.
+const READ_LIMIT: Duration = Duration::from_secs(3);
+/// UPnP answers are unauthenticated UDP; forged senders must not pile up work.
+const SSDP_MAX_DEVICES: usize = 1024;
 
 #[derive(Default, Clone, Debug)]
 pub struct Http {
@@ -73,11 +77,27 @@ pub struct Identity {
 
 // ---------------------------------------------------------------- probes
 
-fn connect(ip: Ipv4Addr, port: u16) -> Option<TcpStream> {
+/// A connection whose reads time out one by one (TIMEOUT) and all together (READ_LIMIT).
+struct Conn {
+    stream: TcpStream,
+    end: Instant,
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left.min(TIMEOUT)))?;
+        self.stream.read(buf)
+    }
+}
+
+fn connect(ip: Ipv4Addr, port: u16) -> Option<Conn> {
     let stream = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), TIMEOUT).ok()?;
-    stream.set_read_timeout(Some(TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(TIMEOUT)).ok()?;
-    Some(stream)
+    Some(Conn { stream, end: Instant::now() + READ_LIMIT })
 }
 
 fn clean(s: &str) -> String {
@@ -103,7 +123,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Text between `<name ...>` and `</name>`, case-insensitive.
 pub fn tag(text: &str, name: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
+    let (lower, name) = (text.to_ascii_lowercase(), name.to_ascii_lowercase());
     let open = lower.find(&format!("<{name}"))?;
     let start = open + lower[open..].find('>')? + 1;
     let end = start + lower[start..].find(&format!("</{name}"))?;
@@ -119,9 +139,11 @@ fn header(text: &str, name: &str) -> Option<String> {
 
 fn http_get(ip: Ipv4Addr, port: u16, path: &str) -> Option<String> {
     let mut stream = connect(ip, port)?;
-    write!(stream, "GET {path} HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: NetScan\r\nConnection: close\r\n\r\n").ok()?;
+    // one write: simple web servers answer whatever their first read returns
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: NetScan\r\nConnection: close\r\n\r\n");
+    stream.stream.write_all(request.as_bytes()).ok()?;
     let mut buf = Vec::new();
-    let _ = (&stream).take(64 * 1024).read_to_end(&mut buf); // a read timeout still leaves what arrived
+    let _ = stream.take(64 * 1024).read_to_end(&mut buf); // a read timeout still leaves what arrived
     (!buf.is_empty()).then(|| String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -137,7 +159,7 @@ const SPNEGO_PREFIX: [u8; 34] = [
     0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a, 0xa2, 0x2a, 0x04, 0x28,
 ];
 
-fn smb2_send(stream: &mut TcpStream, command: u16, message_id: u64, body: &[u8]) -> Option<()> {
+fn smb2_send(stream: &mut Conn, command: u16, message_id: u64, body: &[u8]) -> Option<()> {
     let mut msg = vec![0u8; 4]; // NetBIOS session header, length filled in below
     msg.extend(b"\xFESMB");
     msg.extend(64u16.to_le_bytes()); // header size
@@ -150,10 +172,10 @@ fn smb2_send(stream: &mut TcpStream, command: u16, message_id: u64, body: &[u8])
     msg.extend(body);
     let len = (msg.len() - 4) as u32;
     msg[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
-    stream.write_all(&msg).ok()
+    stream.stream.write_all(&msg).ok()
 }
 
-fn netbios_read(stream: &mut TcpStream) -> Option<Vec<u8>> {
+fn netbios_read(stream: &mut Conn) -> Option<Vec<u8>> {
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).ok()?;
     let len = u32::from_be_bytes([0, head[1], head[2], head[3]]) as usize;
@@ -204,7 +226,8 @@ fn unbase64(text: &str) -> Vec<u8> {
 pub fn winrm(ip: Ipv4Addr) -> Option<Smb> {
     let mut stream = connect(ip, 5985)?;
     let token = base64(&ntlm_negotiate());
-    write!(stream, "POST /wsman HTTP/1.1\r\nHost: {ip}:5985\r\nAuthorization: Negotiate {token}\r\nContent-Length: 0\r\n\r\n").ok()?;
+    let request = format!("POST /wsman HTTP/1.1\r\nHost: {ip}:5985\r\nAuthorization: Negotiate {token}\r\nContent-Length: 0\r\n\r\n");
+    stream.stream.write_all(request.as_bytes()).ok()?;
     let mut buf = [0u8; 8192];
     let mut len = 0;
     // the 401 head is all we need; don't wait for the server to close a kept-alive connection
@@ -476,26 +499,31 @@ pub fn ssdp(listen: Duration) -> HashMap<Ipv4Addr, Upnp> {
             break;
         }
         let Ok((n, SocketAddr::V4(from))) = socket.recv_from(&mut buf) else { break };
+        if seen.len() >= SSDP_MAX_DEVICES && !seen.contains_key(from.ip()) {
+            continue;
+        }
         let text = String::from_utf8_lossy(&buf[..n]);
         let entry = seen.entry(*from.ip()).or_default();
         entry.0 = entry.0.take().or_else(|| header(&text, "server"));
         entry.1 = entry.1.take().or_else(|| header(&text, "location"));
     }
     let hosts: Vec<(Ipv4Addr, (Option<String>, Option<String>))> = seen.into_iter().collect();
-    let described = par_map(&hosts, 64, &Progress::default(), |(_, (server, location))| {
-        let mut upnp = location.as_deref().and_then(description).unwrap_or_default();
+    let described = par_map(&hosts, 64, &Progress::default(), |(ip, (server, location))| {
+        let mut upnp = location.as_deref().and_then(|url| description(url, *ip)).unwrap_or_default();
         upnp.server = server.clone();
         upnp
     });
     hosts.into_iter().map(|(ip, _)| ip).zip(described).collect()
 }
 
-/// Fetches a UPnP device description from an `http://host:port/path` URL.
-fn description(url: &str) -> Option<Upnp> {
+/// Fetches a UPnP device description from an `http://host:port/path` URL, only from the device that sent it:
+/// the URL is unauthenticated and could otherwise point NetScan at any machine, this one included.
+fn description(url: &str, from: Ipv4Addr) -> Option<Upnp> {
     let rest = url.strip_prefix("http://")?;
     let (authority, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
     let (host, port) = authority.split_once(':').map_or((authority, Some(80)), |(h, p)| (h, p.parse().ok()));
-    let xml = http_get(host.parse().ok()?, port?, &path)?;
+    let host = host.parse().ok().filter(|h| *h == from)?;
+    let xml = http_get(host, port?, &path)?;
     let model = match (tag(&xml, "modelName"), tag(&xml, "modelNumber")) {
         (Some(name), Some(number)) if !name.contains(&number) => Some(format!("{name} {number}")),
         (name, number) => name.or(number),
@@ -1018,5 +1046,50 @@ mod tests {
         let vm = id(128, &[3389], Evidence::default(), Some("00-15-5D-01-02-03"));
         assert_eq!(vm.kind, Kind::WindowsServer, "Hyper-V guest with RDP");
         assert_eq!(id(64, &[], Evidence::default(), None).kind, Kind::Unknown);
+    }
+
+    /// Serves one connection on loopback and returns its port.
+    fn serve(answer: impl FnOnce(TcpStream) + Send + 'static) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || answer(listener.accept().unwrap().0));
+        port
+    }
+
+    /// One byte every 100 ms never trips the timeout of a single read; only a limit for the whole answer does.
+    #[test]
+    fn slow_host_cannot_hold_up_the_scan() {
+        let port = serve(|mut s| while s.write_all(b"A").is_ok() { thread::sleep(Duration::from_millis(100)) });
+        let started = Instant::now();
+        assert!(http(Ipv4Addr::LOCALHOST, port).is_some(), "what arrived until then still counts");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    /// Simple web servers in printers and cameras read once and answer what they got.
+    #[test]
+    fn http_request_leaves_in_one_piece() {
+        for _ in 0..50 { // pieces often arrive together, so one try proves nothing
+            let port = serve(|mut s| {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap();
+                let whole = buf[..n].ends_with(b"\r\n\r\n");
+                let _ = s.write_all(format!("HTTP/1.0 200 OK\r\n\r\n<title>{whole}</title>").as_bytes());
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                let _ = s.read(&mut buf); // closing with unread data would reset the connection
+            });
+            assert_eq!(http(Ipv4Addr::LOCALHOST, port).and_then(|h| h.title).as_deref(), Some("true"));
+        }
+    }
+
+    /// The address comes from an unauthenticated UDP answer: it must not send NetScan to other machines.
+    #[test]
+    fn upnp_description_only_from_the_device_itself() {
+        let page = |mut s: TcpStream| {
+            let _ = s.read(&mut [0u8; 1024]);
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n<modelName>Play:1</modelName>");
+        };
+        let url = format!("http://127.0.0.1:{}/desc.xml", serve(page));
+        assert!(description(&url, Ipv4Addr::new(10, 0, 0, 9)).is_none(), "another device points at this PC");
+        assert_eq!(description(&url, Ipv4Addr::LOCALHOST).and_then(|u| u.model).as_deref(), Some("Play:1"));
     }
 }

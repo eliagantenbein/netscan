@@ -1105,9 +1105,9 @@ fn csv(rows: &[Vec<String>]) -> String {
     out
 }
 
-/// A leading = + - @ would run as a formula in Excel; device names, banners and web titles are untrusted.
+/// A leading = + - @ (also behind a tab or line break) would run as a formula in Excel; device names, banners and web titles are untrusted.
 fn defuse(f: &str) -> String {
-    if f.starts_with(['=', '+', '-', '@']) { format!("'{f}") } else { f.to_string() }
+    if f.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) { format!("'{f}") } else { f.to_string() }
 }
 
 /// One tab-separated line for the clipboard, safe to paste into Excel.
@@ -1173,7 +1173,12 @@ pub fn ping_text(rtt: Option<u32>) -> String {
     }
 }
 
-/// Every column, tab-separated: for the filter and "copy whole row".
+/// Every column as one line for the clipboard.
+fn whole_row(h: &Host) -> String {
+    tsv_row(&Col::ALL.map(|c| c.text(h)))
+}
+
+/// Every column, tab-separated, for the filter.
 fn row_text(h: &Host) -> String {
     Col::ALL.iter().map(|c| c.text(h)).collect::<Vec<_>>().join("\t")
 }
@@ -1269,7 +1274,7 @@ fn host_actions(ui: &mut Ui, h: &Host) -> (Option<Action>, bool) {
             ("IP-Adresse", Some(h.ip.to_string())),
             ("Hostname", h.name.clone()),
             ("MAC-Adresse", h.mac.clone()),
-            ("Ganze Zeile", Some(row_text(h))),
+            ("Ganze Zeile", Some(whole_row(h))),
         ];
         for (label, value) in values {
             if ui.add_enabled(value.is_some(), egui::Button::new(label)).clicked() {
@@ -1474,5 +1479,17 @@ mod tests {
         assert!(is_newer("1.0.0", "0.2.0"));
         assert!(!is_newer("v0.2.0", "0.2.0"));
         assert!(!is_newer("0.1.9", "0.2.0"));
+    }
+
+    #[test]
+    fn copied_whole_row_is_excel_safe() {
+        let h = Host {
+            ip: Ipv4Addr::new(10, 0, 0, 2), rtt_ms: None, ttl: None, mac: None, name: Some("=HYPERLINK(1)".into()), services: vec![],
+            kind: Kind::Unknown, os: None, os_source: None, vendor: None, model: Some("a\n=cmd".into()), domain: None, details: vec![],
+        };
+        let row = whole_row(&h);
+        assert!(row.contains("\t'=HYPERLINK(1)\t") && row.contains("\ta =cmd\t"), "{row:?}");
+        // Excel skips a leading tab or line break before the formula
+        assert_eq!(csv(&[vec!["\t=1+1".to_string()]]), "\u{FEFF}'\t=1+1\r\n");
     }
 }

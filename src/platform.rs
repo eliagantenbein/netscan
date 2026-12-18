@@ -26,15 +26,9 @@ pub fn settings_file() -> Option<PathBuf> {
 /// Tag of the newest GitHub release, via the curl that ships with Windows 10+, macOS and most Linux desktops (no TLS stack in the app).
 pub fn latest_release(repo: &str) -> Result<String, String> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let mut cmd = std::process::Command::new("curl");
-    cmd.args(["-sS", "--max-time", "10", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: NetScan", "-w", "\n%{http_code}", &url]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000; // no console flashing up behind the GUI
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().map_err(|_| "curl nicht gefunden".to_string())?;
+    let out = curl()
+        .args(["-sS", "--max-time", "10", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: NetScan", "-w", "\n%{http_code}", &url])
+        .output().map_err(|_| "curl nicht gefunden".to_string())?;
     let text = String::from_utf8_lossy(&out.stdout);
     let (body, code) = text.rsplit_once('\n').unwrap_or(("", &text));
     match code.trim() {
@@ -87,6 +81,7 @@ mod imp {
     use std::ffi::c_void;
     use std::net::Ipv4Addr;
     use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
     use std::process::Command;
     use std::sync::Once;
 
@@ -108,6 +103,18 @@ mod imp {
         fn GetIpNetTable(table: *mut c_void, size: *mut u32, sort: i32) -> u32;
         fn GetBestRoute(dest: u32, src: u32, row: *mut c_void) -> u32;
         fn GetIpAddrTable(table: *mut c_void, size: *mut u32, sort: i32) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buf: *mut u16, len: u32) -> u32;
+    }
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptHash(
+            algorithm: *mut c_void, secret: *const u8, secret_len: u32, input: *const u8, input_len: u32, output: *mut u8, output_len: u32,
+        ) -> i32;
     }
 
     #[link(name = "ws2_32")]
@@ -215,9 +222,41 @@ mod imp {
         (rc == 0 && len > 0).then(|| String::from_utf16_lossy(&name[..len]))
     }
 
+    /// A Windows tool by its full path. `Command::new("curl")` would prefer a curl.exe lying next to NetScan.exe,
+    /// and the download folder NetScan often runs from is full of files from elsewhere.
+    fn system_tool(name: &str) -> PathBuf {
+        let mut buf = [0u16; 260]; // MAX_PATH
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        PathBuf::from(String::from_utf16_lossy(&buf[..len.min(buf.len())])).join(name)
+    }
+
+    /// cmd that finds programs through PATH only, not in the current folder first (same reason as above).
+    fn shell() -> Command {
+        let mut cmd = Command::new(system_tool("cmd.exe"));
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+        cmd
+    }
+
+    /// Windows' own curl (Windows 10 1803 / Server 2019 and later), without a console flashing up behind the GUI.
+    pub fn curl() -> Command {
+        let mut cmd = Command::new(system_tool("curl.exe"));
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+
+    /// SHA-256 as hex, computed by Windows.
+    fn sha256(data: &[u8]) -> Option<String> {
+        const BCRYPT_SHA256_ALG_HANDLE: *mut c_void = 0x41 as *mut c_void;
+        let mut hash = [0u8; 32];
+        let status = unsafe {
+            BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, data.as_ptr(), data.len().try_into().ok()?, hash.as_mut_ptr(), 32)
+        };
+        (status == 0).then(|| hash.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
     /// URLs, UNC paths and files go to their default program.
     pub fn open(target: &str) {
-        let _ = Command::new("explorer").arg(target).spawn();
+        let _ = Command::new(system_tool(r"..\explorer.exe")).arg(target).spawn();
     }
 
     /// File share address: `\\ip` or `\\ip\name`.
@@ -226,13 +265,13 @@ mod imp {
     }
 
     pub fn remote_desktop(ip: Ipv4Addr) {
-        let _ = Command::new("mstsc").arg(format!("/v:{ip}")).spawn();
+        let _ = Command::new(system_tool("mstsc.exe")).arg(format!("/v:{ip}")).spawn();
     }
 
     /// Runs a command line tool in its own console window that stays open afterwards.
     fn console(args: &[&str]) {
         const CREATE_NEW_CONSOLE: u32 = 0x10;
-        let _ = Command::new("cmd").arg("/k").args(args).creation_flags(CREATE_NEW_CONSOLE).spawn();
+        let _ = shell().arg("/k").args(args).creation_flags(CREATE_NEW_CONSOLE).spawn();
     }
 
     pub fn ssh(ip: Ipv4Addr) {
@@ -260,14 +299,17 @@ mod imp {
         std::thread::spawn(move || {
             let updated = std::env::current_exe().and_then(|exe| {
                 let download = super::with_suffix(&exe, ".download");
-                let fetched = Command::new("curl")
+                let fetched = curl()
                     .args(["-fsSL", "--max-time", "300", "-o"])
                     .arg(&download)
                     .arg(format!("{releases}/download/NetScan.exe"))
-                    .creation_flags(CREATE_NO_WINDOW)
                     .status()?
                     .success();
-                if !fetched || !super::looks_like_exe(&download) {
+                let sums = curl().args(["-fsSL", "--max-time", "30"]).arg(format!("{releases}/download/SHA256SUMS.txt")).output()?.stdout;
+                let genuine = std::fs::read(&download).ok().and_then(|data| sha256(&data)).is_some_and(|hash| {
+                    super::checksum_matches(&String::from_utf8_lossy(&sums), "NetScan.exe", &hash)
+                });
+                if !fetched || !genuine || !super::looks_like_exe(&download) {
                     let _ = std::fs::remove_file(&download);
                     return Err(std::io::Error::other("Download fehlgeschlagen"));
                 }
@@ -285,6 +327,36 @@ mod imp {
     }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// `Command::new("curl")` would prefer a curl.exe lying next to NetScan.exe, e.g. in the download folder.
+        #[test]
+        fn windows_tools_come_from_the_system_folder() {
+            for name in ["curl.exe", "cmd.exe", "mstsc.exe", r"..\explorer.exe"] {
+                let path = system_tool(name);
+                assert!(path.is_absolute() && path.exists(), "{}", path.display());
+            }
+        }
+
+        #[test]
+        fn console_ignores_programs_in_the_current_folder() {
+            let dir = std::env::temp_dir().join(format!("netscan-shell-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("netscan-planted.bat"), "@echo PLANTED").unwrap();
+            let out = shell().args(["/c", "netscan-planted"]).current_dir(&dir).output().unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("PLANTED"));
+        }
+
+        #[test]
+        fn hashes_like_sha256sum() {
+            let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            assert_eq!(sha256(b"abc").as_deref(), Some(abc));
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -372,8 +444,13 @@ mod imp {
         rl.cur.try_into().unwrap_or(usize::MAX)
     }
 
+    pub fn curl() -> Command {
+        Command::new("curl")
+    }
+
     fn run(program: &str, args: &[&str]) -> String {
-        Command::new(program).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+        // translated tools (German ping: "64 Bytes von … Zeit=1.42 ms") would not parse
+        Command::new(program).args(args).env("LC_ALL", "C").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
     }
 
     #[cfg(target_os = "macos")]
@@ -527,6 +604,15 @@ mod imp {
         console(&["tracepath", "-n", &ip.to_string()]);
     }
 
+    #[cfg(test)]
+    mod tests {
+        /// A German `ping` prints "64 Bytes von … Zeit=1.42 ms", which parse_ping does not know.
+        #[test]
+        fn tools_answer_in_english() {
+            assert_eq!(super::run("sh", &["-c", "printf %s \"$LC_ALL\""]), "C");
+        }
+    }
+
     /// Runs the official install line in a terminal; it stops this NetScan, replaces it and starts the new one.
     pub fn self_update(repo: &str) {
         let exe = std::env::current_exe().ok();
@@ -537,6 +623,12 @@ mod imp {
         let target = exe.map(|p| p.to_string_lossy().replace('\'', r"'\''")).unwrap_or_default();
         console(&[&format!("curl -fsSL https://raw.githubusercontent.com/{repo}/main/install.sh | NETSCAN_TARGET='{target}' sh")]);
     }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// Whether `sums` (the release's SHA256SUMS.txt, "hash  name" per line) lists `file` with this hash.
+fn checksum_matches(sums: &str, file: &str, hash: &str) -> bool {
+    sums.lines().filter_map(|l| l.split_once("  ")).any(|(h, name)| name.trim() == file && h.eq_ignore_ascii_case(hash))
 }
 
 // the parsers serve macOS and Linux; they are tested on every platform
@@ -686,5 +778,14 @@ mod tests {
         if cfg!(target_endian = "little") {
             assert_eq!(lan, Ipv4Addr::new(192, 168, 1, 1));
         }
+    }
+
+    #[test]
+    fn checks_the_download_against_the_published_sums() {
+        let sums = "aa11  NetScan.exe\nbb22  NetScan-macOS.zip\n";
+        assert!(checksum_matches(sums, "NetScan.exe", "AA11"));
+        assert!(!checksum_matches(sums, "NetScan.exe", "bb22"), "hash of another file");
+        assert!(!checksum_matches(sums, "NetScan-linux.tar.gz", "aa11"), "not listed");
+        assert!(!checksum_matches("", "NetScan.exe", ""), "no sums at all");
     }
 }
