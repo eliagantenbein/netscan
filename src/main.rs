@@ -239,6 +239,8 @@ fn main() -> eframe::Result {
         "NetScan",
         options,
         Box::new(|cc| {
+            #[cfg(windows)]
+            platform::ignore_raw_keyboard();
             cc.egui_ctx.global_style_mut(|style| {
                 style.spacing.item_spacing = egui::vec2(8.0, 6.0);
                 style.spacing.button_padding = egui::vec2(10.0, 5.0);

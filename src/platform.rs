@@ -117,6 +117,19 @@ mod imp {
         ) -> i32;
     }
 
+    #[repr(C)]
+    struct RawInputDevice {
+        usage_page: u16,
+        usage: u16,
+        flags: u32,
+        window: *mut c_void,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterRawInputDevices(devices: *const RawInputDevice, count: u32, size: u32) -> i32;
+    }
+
     #[link(name = "ws2_32")]
     extern "system" {
         fn WSAStartup(version: u16, data: *mut c_void) -> i32;
@@ -328,6 +341,14 @@ mod imp {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    /// winit registers mouse and keyboard for raw input at start. NetScan only needs the normal key events of its
+    /// window, and raw keyboard input is what keyloggers use too. The mouse stays: egui reads its raw motion.
+    pub fn ignore_raw_keyboard() {
+        const RIDEV_REMOVE: u32 = 1;
+        let keyboard = RawInputDevice { usage_page: 1, usage: 6, flags: RIDEV_REMOVE, window: std::ptr::null_mut() };
+        unsafe { RegisterRawInputDevices(&keyboard, 1, std::mem::size_of::<RawInputDevice>() as u32) };
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -349,6 +370,27 @@ mod imp {
             let out = shell().args(["/c", "netscan-planted"]).current_dir(&dir).output().unwrap();
             std::fs::remove_dir_all(&dir).unwrap();
             assert!(!String::from_utf8_lossy(&out.stdout).contains("PLANTED"));
+        }
+
+        #[test]
+        fn raw_keyboard_input_is_switched_off() {
+            extern "system" {
+                fn GetRegisteredRawInputDevices(devices: *mut RawInputDevice, count: *mut u32, size: u32) -> u32;
+            }
+            let size = std::mem::size_of::<RawInputDevice>() as u32;
+            let device = |usage| RawInputDevice { usage_page: 1, usage, flags: 0, window: std::ptr::null_mut() };
+            let registered = || {
+                let mut list = [0; 8].map(device);
+                let mut count = list.len() as u32;
+                let found = unsafe { GetRegisteredRawInputDevices(list.as_mut_ptr(), &mut count, size) };
+                assert_ne!(found, u32::MAX);
+                list[..found as usize].iter().map(|d| d.usage).collect::<Vec<_>>()
+            };
+            // mouse (2) and keyboard (6), as winit registers them at start
+            assert_ne!(unsafe { RegisterRawInputDevices([device(2), device(6)].as_ptr(), 2, size) }, 0);
+            assert!(registered().contains(&6));
+            ignore_raw_keyboard();
+            assert_eq!(registered(), [2]);
         }
 
         #[test]
