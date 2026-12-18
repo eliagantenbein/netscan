@@ -335,9 +335,17 @@ pub fn port_details(open: &[(Ipv4Addr, u16)], progress: &Progress) -> Vec<Option
 
 /// Every host × port combination in parallel; returns the open ones in host/port order.
 pub fn scan_ports(hosts: &[Ipv4Addr], ports: &[u16], timeout_ms: u64, progress: &Progress) -> Vec<(Ipv4Addr, u16)> {
-    let pairs: Vec<(Ipv4Addr, u16)> = hosts.iter().flat_map(|h| ports.iter().map(move |p| (*h, *p))).collect();
-    progress.start("Ports", pairs.len());
-    scan_ports_inner(&pairs, timeout_ms, progress)
+    const BLOCK: usize = 1 << 20; // pairs listed at once; all ports of a large range would not fit into memory
+    progress.start("Ports", hosts.len() * ports.len());
+    let mut open = Vec::new();
+    for block in hosts.chunks((BLOCK / ports.len().max(1)).max(1)) {
+        if progress.cancelled() {
+            break;
+        }
+        let pairs: Vec<(Ipv4Addr, u16)> = block.iter().flat_map(|h| ports.iter().map(move |p| (*h, *p))).collect();
+        open.extend(scan_ports_inner(&pairs, timeout_ms, progress));
+    }
+    open
 }
 
 fn scan_ports_inner(pairs: &[(Ipv4Addr, u16)], timeout_ms: u64, progress: &Progress) -> Vec<(Ipv4Addr, u16)> {
@@ -430,5 +438,17 @@ mod tests {
             );
         }
         println!("{} Hosts in {:.1} s", hosts.len(), started.elapsed().as_secs_f32());
+    }
+
+    /// Listing every host × port pair up front took gigabytes for a large range with all ports.
+    #[test]
+    fn huge_port_scan_starts_and_stops_at_once() {
+        let hosts: Vec<Ipv4Addr> = (0..1000u32).map(|i| Ipv4Addr::from(0x0A00_0000 + i)).collect();
+        let ports: Vec<u16> = (1..=65535).collect();
+        let progress = Progress::default();
+        progress.cancel();
+        let started = Instant::now();
+        assert!(scan_ports(&hosts, &ports, 500, &progress).is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     }
 }

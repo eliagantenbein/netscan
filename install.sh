@@ -7,10 +7,21 @@ RELEASE=https://github.com/eliagantenbein/netscan/releases/latest/download
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-install_macos() {
+# Downloads a release file and compares it with the published checksum
+fetch() {
     echo "Lade NetScan herunter …"
-    curl -fsSL "$RELEASE/NetScan-macOS.zip" -o "$TMP/NetScan.zip"
-    ditto -x -k "$TMP/NetScan.zip" "$TMP"
+    curl -fsSL "$RELEASE/$1" -o "$TMP/$1"
+    want=$(curl -fsSL "$RELEASE/SHA256SUMS.txt" | awk -v f="$1" '$2 == f { print $1 }')
+    if command -v sha256sum >/dev/null; then have=$(sha256sum < "$TMP/$1"); else have=$(shasum -a 256 < "$TMP/$1"); fi
+    if [ -z "$want" ] || [ "${have%% *}" != "$want" ]; then
+        echo "Die Prüfsumme von $1 stimmt nicht, NetScan wurde nicht installiert. Bitte später nochmals versuchen." >&2
+        exit 1
+    fi
+}
+
+install_macos() {
+    fetch NetScan-macOS.zip
+    ditto -x -k "$TMP/NetScan-macOS.zip" "$TMP"
 
     DEST=/Applications
     [ -w "$DEST" ] || { DEST="$HOME/Applications"; mkdir -p "$DEST"; }
@@ -34,8 +45,8 @@ install_macos() {
 # Per user, no root: binary in ~/.local/bin, icon and menu entry under ~/.local/share (XDG standard paths)
 install_linux() {
     [ "$(uname -m)" = x86_64 ] || { echo "NetScan gibt es für Linux nur für x86_64 (dieser Rechner: $(uname -m))."; exit 1; }
-    echo "Lade NetScan herunter …"
-    curl -fsSL "$RELEASE/NetScan-linux-x86_64.tar.gz" | tar -xz -C "$TMP"
+    fetch NetScan-linux-x86_64.tar.gz
+    tar -xzf "$TMP/NetScan-linux-x86_64.tar.gz" -C "$TMP"
 
     BIN="$HOME/.local/bin"
     DATA="${XDG_DATA_HOME:-$HOME/.local/share}"

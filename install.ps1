@@ -7,14 +7,21 @@
     $ProgressPreference = 'SilentlyContinue' # the progress bar makes Invoke-WebRequest many times slower
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $url = 'https://github.com/eliagantenbein/netscan/releases/latest/download/NetScan.exe'
+    $release = 'https://github.com/eliagantenbein/netscan/releases/latest/download'
     $dir = Join-Path $env:LOCALAPPDATA 'Programs\NetScan'
     $exe = Join-Path $dir 'NetScan.exe'
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
     Write-Host 'Lade NetScan herunter ...'
     $download = "$exe.download"
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $download
+    Invoke-WebRequest -UseBasicParsing -Uri "$release/NetScan.exe" -OutFile $download
+    Invoke-WebRequest -UseBasicParsing -Uri "$release/SHA256SUMS.txt" -OutFile "$download.sums"
+    $want = Get-Content "$download.sums" | Where-Object { $_ -match '^(\w{64})  NetScan\.exe$' } | ForEach-Object { $Matches[1] }
+    Remove-Item "$download.sums"
+    if (-not $want -or (Get-FileHash -Algorithm SHA256 -Path $download).Hash -ne $want) {
+        Remove-Item $download
+        throw 'Die Pruefsumme von NetScan.exe stimmt nicht, NetScan wurde nicht installiert. Bitte spaeter nochmals versuchen.'
+    }
 
     $running = @(Get-Process -Name NetScan -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
     if ($running) {
